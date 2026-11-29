@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap>
+    <loc>https://www.dubicars.com/sitemap-general-1.xml</loc>
+    <lastmod>2026-11-29</lastmod>
+  </sitemap>
+  <sitemap>
+    <loc>https://www.dubicars.com/sitemap-used-cars-1.xml</loc>
+    <lastmod>2026-11-29</lastmod>
+  </sitemap>
+  <sitemap>
+    <loc>https://www.dubicars.com/sitemap-used-cars-2.xml</loc>
+    <lastmod>2026-11-29</lastmod>
+  </sitemap>
+  <sitemap>
+    <loc>https://www.dubicars.com/sitemap-car-listings-1.xml</loc>
+    <lastmod>2026-11-29</lastmod>
+  </sitemap>
+  <sitemap>
+    <loc>https://www.dubicars.com/sitemap-used-cars-ar-1.xml</loc>
+    <lastmod>2026-11-29</lastmod>
+  </sitemap>
+  <sitemap>
+    <loc>https://www.dubicars.com/sitemap-dealers-1.xml</loc>
+    <lastmod>2026-11-29</lastmod>
+  </sitemap>
+  <sitemap>
+    <loc>https://www.dubicars.com/sitemap-car-listings-ar-1.xml</loc>
+    <lastmod>2026-11-29</lastmod>
+  </sitemap>
+</sitemapindex>

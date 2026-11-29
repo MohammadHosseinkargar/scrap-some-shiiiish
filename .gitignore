@@ -4,3 +4,6 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 scraper.log
+
+# saved Cloudflare refusal pages (diagnostics)
+blocked_pages/

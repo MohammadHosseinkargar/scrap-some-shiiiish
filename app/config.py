@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -38,12 +38,18 @@ class Settings(BaseSettings):
     # --- run limits -----------------------------------------------------
     # Authorized ceiling: 5 complete runs per rolling hour. Never higher.
     max_runs_per_hour: int = AUTHORIZED_MAX_RUNS_PER_HOUR
+    # What the environment asked for, kept only so the CLI can say it was capped.
+    max_runs_per_hour_requested: int | None = None
     # The run cap limits how many runs may *start* per hour, not how many listings
     # a run may read. One long run therefore already reaches ~900-1000
     # listings/hour at a 4 second page delay (1000 pages x 4s = 67 minutes).
     max_listings_per_run: int = 1000
 
     # --- browser --------------------------------------------------------
+    # Tabs fetching listings in parallel inside one run. The request rate is
+    # concurrency / request_delay_seconds; the 5 runs/hour cap is unaffected.
+    # Keep 1 until DubiCars has allowlisted the integration.
+    concurrency: int = 1
     request_delay_seconds: float = 4.0
     page_timeout_ms: int = 45000
     headless: bool = True
@@ -54,6 +60,13 @@ class Settings(BaseSettings):
     )
     # Extra wait for JS rendered listings once the DOM is ready.
     jsonld_wait_ms: int = 8000
+    # A bot-check interstitial ("Just a moment...") sometimes finishes on its own
+    # in a real browser. We wait passively for that long before reporting the
+    # access failure. Nothing is clicked, solved or spoofed; 0 disables the wait.
+    challenge_settle_seconds: int = 15
+    # Keep the refused page (HTML + status + title) for diagnosis.
+    block_dump_html: bool = True
+    block_dump_dir: str = "blocked_pages"
 
     # --- reliability ----------------------------------------------------
     resume_enabled: bool = True
@@ -81,6 +94,14 @@ class Settings(BaseSettings):
             value = "postgresql+psycopg://" + value[len("postgresql://"):]
         return value
 
+    @model_validator(mode="before")
+    @classmethod
+    def _remember_requested_runs(cls, values):
+        """Keep the configured value so the cap can be reported, not silenced."""
+        if isinstance(values, dict) and "max_runs_per_hour" in values:
+            return {**values, "max_runs_per_hour_requested": values["max_runs_per_hour"]}
+        return values
+
     @field_validator("max_runs_per_hour")
     @classmethod
     def _cap_run_limit(cls, value: int) -> int:
@@ -100,6 +121,16 @@ class Settings(BaseSettings):
     @classmethod
     def _min_one_batch(cls, value: int) -> int:
         return max(1, value)
+
+    @field_validator("concurrency")
+    @classmethod
+    def _clamp_concurrency(cls, value: int) -> int:
+        return min(8, max(1, int(value)))
+
+    @field_validator("challenge_settle_seconds")
+    @classmethod
+    def _no_negative_settle(cls, value: int) -> int:
+        return max(0, int(value))
 
     @field_validator("request_delay_seconds")
     @classmethod
@@ -121,9 +152,9 @@ class Settings(BaseSettings):
 
     @property
     def listing_throughput_per_hour(self) -> int:
-        """Upper bound of listings per hour: one page load per request delay."""
+        """Upper bound of listings per hour: tabs / delay page loads per second."""
         delay = max(float(self.request_delay_seconds), 0.5)
-        return int(3600 / delay)
+        return int(3600 / delay * max(1, self.concurrency))
 
     def masked_database_url(self) -> str:
         """Database URL safe for logs (password removed)."""

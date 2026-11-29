@@ -22,6 +22,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Awaitable, Callable
 
 from playwright.async_api import (
@@ -33,7 +34,7 @@ from playwright.async_api import (
 )
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.config import settings
+from app.config import AUTHORIZED_MAX_RUNS_PER_HOUR, PROJECT_ROOT, settings
 from app.database import DatabaseUnavailable, SessionLocal, check_database, init_db
 from app.limiter import RunPlan, finish_run, plan_run, touch_run
 from app.logging_setup import setup_logging
@@ -139,15 +140,82 @@ def _effective_batch_size(args: argparse.Namespace) -> int:
     return max(1, args.batch_size or settings.batch_size)
 
 
-def _looks_blocked(status: int | None, title: str, html: str) -> bool:
-    if status in BLOCK_STATUSES:
-        return True
+def _is_interstitial(title: str, html: str) -> bool:
+    """True when the document itself is a bot-check page, not a plain refusal."""
     haystack = f"{title}\n{html[:8000]}".lower()
     return any(marker in haystack for marker in CHALLENGE_MARKERS)
 
 
+def _looks_blocked(status: int | None, title: str, html: str) -> bool:
+    if status in BLOCK_STATUSES:
+        return True
+    return _is_interstitial(title, html)
+
+
+def _dump_blocked_page(url: str, status: int | None, title: str, html: str) -> None:
+    """Keep what the source actually returned, so the refusal can be inspected."""
+    if not settings.block_dump_html:
+        return
+    try:
+        directory = Path(settings.block_dump_dir)
+        if not directory.is_absolute():
+            directory = PROJECT_ROOT / directory
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        path = directory / f"blocked-{stamp}.html"
+        path.write_text(
+            "<!-- url: {url}\n     status: {status}\n     title: {title} -->\n{html}".format(
+                url=url, status=status, title=title, html=html
+            ),
+            encoding="utf-8",
+        )
+        log.warning("refused page saved for diagnosis: %s", path)
+    except OSError as exc:  # diagnostics must never break the run
+        log.debug("cannot save the refused page: %s", exc)
+
+
+async def _settle_challenge(page: Page, url: str) -> bool:
+    """Let the source's own bot check finish by itself, passively.
+
+    Nothing is clicked, typed, solved, spoofed or hidden: we simply keep the page
+    open the way a normal browser would and watch for the listing to replace the
+    interstitial. Returns ``True`` when it did.
+    """
+    budget = max(0, int(settings.challenge_settle_seconds))
+    if budget == 0:
+        return False
+    log.warning(
+        "bot-check page at %s: waiting up to %ds for it to finish by itself "
+        "(passive wait, no bypass)",
+        url,
+        budget,
+    )
+    started = time.monotonic()
+    deadline = started + budget
+    while time.monotonic() < deadline:
+        try:
+            await page.wait_for_timeout(1000)
+            title = await page.title()
+            html = await page.content()
+        except Exception as exc:  # noqa: BLE001 - page/context may have gone away
+            log.debug("challenge wait ended early: %s", exc)
+            return False
+        if not _is_interstitial(title, html):
+            log.info(
+                "bot-check page finished on its own after %.0fs: %s",
+                time.monotonic() - started,
+                url,
+            )
+            return True
+    return False
+
+
 async def load_page(page: Page, url: str) -> str:
     """Navigate to a listing and return its HTML.
+
+    A plain refusal (401/403/429/503) is reported immediately. When the response is
+    a bot-check interstitial instead, the page gets ``CHALLENGE_SETTLE_SECONDS`` to
+    finish on its own before the access failure is reported.
 
     Raises :class:`AccessDenied` when the source refuses access, and
     :class:`PlaywrightTimeout` when the page does not load in time.
@@ -156,9 +224,29 @@ async def load_page(page: Page, url: str) -> str:
         url, wait_until="domcontentloaded", timeout=settings.page_timeout_ms
     )
     status = response.status if response is not None else None
-    if status in BLOCK_STATUSES:
+    if status == 404:
+        raise SitemapError(f"HTTP 404 for {url}")
+
+    title = await page.title()
+    html = await page.content()
+    settled = False
+    if _is_interstitial(title, html):
+        settled = await _settle_challenge(page, url)
+        if settled:
+            html = await page.content()
+            title = await page.title()
+            settled = not _is_interstitial(title, html)
+
+    if not settled and (_is_interstitial(title, html) or status in BLOCK_STATUSES):
+        try:  # save what the page settled to, not the pre-JavaScript shell
+            html = await page.content()
+            title = await page.title()
+        except Exception as exc:  # noqa: BLE001 - diagnostics only
+            log.debug("cannot re-read the refused page: %s", exc)
+        _dump_blocked_page(url, status, title, html)
         raise AccessDenied(
-            f"HTTP {status} for {url}; access refused. Stopping without bypassing."
+            f"HTTP {status} for {url} (title={title!r}); access refused. "
+            "Stopping without bypassing."
         )
 
     # Ordinary JavaScript rendering: give the JSON-LD/gallery a moment to appear.
@@ -173,13 +261,12 @@ async def load_page(page: Page, url: str) -> str:
 
     html = await page.content()
     title = await page.title()
-    if _looks_blocked(status, title, html):
+    if _is_interstitial(title, html):
+        _dump_blocked_page(url, status, title, html)
         raise AccessDenied(
             f"challenge/interstitial page for {url} (title={title!r}); "
             "stopping without attempting any bypass."
         )
-    if status == 404:
-        raise SitemapError(f"HTTP 404 for {url}")
     return html
 
 
@@ -283,6 +370,7 @@ async def _process_listings(
     parse: Callable[[str, str], dict] | None = None,
     delay: float | None = None,
     sleep: Callable[[float], Awaitable[None]] | None = None,
+    concurrency: int = 1,
 ) -> BatchOutcome:
     """Read listings batch by batch until the queue or the budget is exhausted.
 
@@ -296,8 +384,54 @@ async def _process_listings(
     delay = settings.request_delay_seconds if delay is None else delay
     sleep = sleep or asyncio.sleep
 
+    concurrency = max(1, int(concurrency))
     outcome = BatchOutcome()
     processed_here = 0
+
+    async def fetch_and_parse(task_id: int, listing_url: str) -> tuple[int, dict] | None:
+        """Fetch and parse one listing; ``None`` when it is recorded as a failure."""
+        try:
+            html = await fetch_page(listing_url)
+        except AccessDenied:
+            raise
+        except PlaywrightTimeout:
+            stats.failed += 1
+            stats.failed_urls.append(listing_url)
+            log.warning("timeout after %dms: %s", settings.page_timeout_ms, listing_url)
+            await asyncio.to_thread(record_failure, run_id, task_id, "navigation timeout")
+            await sleep(delay)
+            return None
+        except SitemapError as exc:  # HTTP 404 and similar
+            stats.failed += 1
+            stats.failed_urls.append(listing_url)
+            log.warning("unusable page %s: %s", listing_url, exc)
+            await asyncio.to_thread(record_failure, run_id, task_id, str(exc))
+            await sleep(delay)
+            return None
+        except Exception as exc:  # noqa: BLE001 - one listing must not kill the run
+            stats.failed += 1
+            stats.failed_urls.append(listing_url)
+            log.exception("browser error on %s: %s", listing_url, exc)
+            await asyncio.to_thread(
+                record_failure, run_id, task_id, f"{type(exc).__name__}: {exc}"
+            )
+            await sleep(delay)
+            return None
+
+        try:
+            data = parse(html, listing_url)
+        except Exception as exc:  # noqa: BLE001 - parsing problems are per listing
+            stats.failed += 1
+            stats.failed_urls.append(listing_url)
+            log.exception("failed to parse %s: %s", listing_url, exc)
+            await asyncio.to_thread(
+                record_failure, run_id, task_id, f"{type(exc).__name__}: {exc}"
+            )
+            await sleep(delay)
+            return None
+
+        await sleep(delay)
+        return (task_id, data)
 
     while processed_here < max_listings:
         size = min(batch_size, max_listings - processed_here)
@@ -315,52 +449,44 @@ async def _process_listings(
         )
 
         collected: list[tuple[int, dict]] = []
-        for position, (task_id, listing_url) in enumerate(batch, start=1):
-            log.info("  [%d/%d] %s", position, len(batch), listing_url)
-            try:
-                html = await fetch_page(listing_url)
-            except AccessDenied as exc:
-                outcome.blocked_reason = str(exc)
-                outcome.exit_code = 2
-                break
-            except PlaywrightTimeout:
-                stats.failed += 1
-                stats.failed_urls.append(listing_url)
-                log.warning("timeout after %dms: %s", settings.page_timeout_ms, listing_url)
-                await asyncio.to_thread(record_failure, run_id, task_id, "navigation timeout")
-                await sleep(delay)
-                continue
-            except SitemapError as exc:  # HTTP 404 and similar
-                stats.failed += 1
-                stats.failed_urls.append(listing_url)
-                log.warning("unusable page %s: %s", listing_url, exc)
-                await asyncio.to_thread(record_failure, run_id, task_id, str(exc))
-                await sleep(delay)
-                continue
-            except Exception as exc:  # noqa: BLE001 - one listing must not kill the run
-                stats.failed += 1
-                stats.failed_urls.append(listing_url)
-                log.exception("browser error on %s: %s", listing_url, exc)
-                await asyncio.to_thread(
-                    record_failure, run_id, task_id, f"{type(exc).__name__}: {exc}"
-                )
-                await sleep(delay)
-                continue
+        if concurrency == 1:
+            for position, (task_id, listing_url) in enumerate(batch, start=1):
+                log.info("  [%d/%d] %s", position, len(batch), listing_url)
+                try:
+                    item = await fetch_and_parse(task_id, listing_url)
+                except AccessDenied as exc:
+                    outcome.blocked_reason = str(exc)
+                    outcome.exit_code = 2
+                    break
+                if item is not None:
+                    collected.append(item)
+        else:
+            stop = asyncio.Event()
 
-            try:
-                data = parse(html, listing_url)
-            except Exception as exc:  # noqa: BLE001 - parsing problems are per listing
-                stats.failed += 1
-                stats.failed_urls.append(listing_url)
-                log.exception("failed to parse %s: %s", listing_url, exc)
-                await asyncio.to_thread(
-                    record_failure, run_id, task_id, f"{type(exc).__name__}: {exc}"
-                )
-                await sleep(delay)
-                continue
+            async def worker(position: int, task_id: int, listing_url: str):
+                if stop.is_set():
+                    return None
+                log.info("  [%d/%d] %s", position, len(batch), listing_url)
+                try:
+                    return await fetch_and_parse(task_id, listing_url)
+                except AccessDenied as exc:  # stop feeding new pages, keep what was read
+                    stop.set()
+                    return exc
 
-            collected.append((task_id, data))
-            await sleep(delay)
+            results = await asyncio.gather(
+                *(
+                    worker(position, task_id, listing_url)
+                    for position, (task_id, listing_url) in enumerate(batch, start=1)
+                )
+            )
+            for result in results:
+                if isinstance(result, AccessDenied):
+                    if outcome.blocked_reason is None:
+                        outcome.blocked_reason = str(result)
+                        outcome.exit_code = 2
+                    continue
+                if result is not None:
+                    collected.append(result)
 
         if collected:
             try:
@@ -478,17 +604,19 @@ async def run(args: argparse.Namespace, stats: RunStats | None = None) -> int:
     started_at = time.monotonic()
     effective_headless = settings.headless and not args.headed
     batch_size = _effective_batch_size(args)
+    concurrency = max(1, int(settings.concurrency))
     limit = _effective_limit(args)
     stats = stats if stats is not None else RunStats()
 
     log.info("=== DubiCars scraping run starting ===")
     log.info("database: %s", settings.masked_database_url())
     log.info(
-        "settings: limit=%d runs/%dmin | batch=%d | delay=%.1fs | timeout=%dms | headless=%s | "
-        "max_listings_per_run=%d | resume=%s | continuous=%s",
+        "settings: limit=%d runs/%dmin | batch=%d | tabs=%d | delay=%.1fs | timeout=%dms | "
+        "headless=%s | max_listings_per_run=%d | resume=%s | continuous=%s",
         settings.max_runs_per_hour,
         60,
         batch_size,
+        concurrency,
         settings.request_delay_seconds,
         settings.page_timeout_ms,
         effective_headless,
@@ -496,10 +624,20 @@ async def run(args: argparse.Namespace, stats: RunStats | None = None) -> int:
         settings.resume_enabled if args.resume is None else args.resume,
         not args.once,
     )
+    requested_runs = settings.max_runs_per_hour_requested
+    if requested_runs and requested_runs > settings.max_runs_per_hour:
+        log.warning(
+            "MAX_RUNS_PER_HOUR=%d was capped to %d: the written authorization allows at "
+            "most %d complete runs per rolling hour, so the extra value is ignored",
+            requested_runs,
+            settings.max_runs_per_hour,
+            AUTHORIZED_MAX_RUNS_PER_HOUR,
+        )
     log.info(
-        "throughput: up to ~%d listing(s)/hour at %.1fs delay "
-        "(one run reads up to %d; the %d run(s)/hour cap is unchanged)",
+        "throughput: up to ~%d listing(s)/hour (%d tab(s) at %.1fs delay each); "
+        "one run reads up to %d, the %d run(s)/hour cap is unchanged",
         settings.listing_throughput_per_hour,
+        concurrency,
         settings.request_delay_seconds,
         limit,
         settings.max_runs_per_hour,
@@ -614,10 +752,22 @@ async def run(args: argparse.Namespace, stats: RunStats | None = None) -> int:
             )
             context.set_default_navigation_timeout(settings.page_timeout_ms)
             context.set_default_timeout(settings.page_timeout_ms)
-            page = await context.new_page()
+            page_pool: asyncio.Queue[Page] = asyncio.Queue()
+            for _ in range(concurrency):
+                page_pool.put_nowait(await context.new_page())
+            if concurrency > 1:
+                log.info(
+                    "%d tab(s) in parallel: request rate up to %.1f page(s)/second",
+                    concurrency,
+                    concurrency / max(settings.request_delay_seconds, 0.1),
+                )
 
             async def fetch_page(url: str) -> str:
-                return await load_page(page, url)
+                page = await page_pool.get()
+                try:
+                    return await load_page(page, url)
+                finally:
+                    page_pool.put_nowait(page)
 
             outcome = await _process_listings(
                 run_id=run_id,
@@ -627,6 +777,7 @@ async def run(args: argparse.Namespace, stats: RunStats | None = None) -> int:
                 fetch_page=fetch_page,
                 persist_batch=_persist_batch,
                 stats=stats,
+                concurrency=concurrency,
             )
 
             if outcome.blocked_reason:

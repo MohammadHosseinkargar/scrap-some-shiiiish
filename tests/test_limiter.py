@@ -167,6 +167,7 @@ def test_listing_volume_is_raised_through_the_per_run_limit():
         max_runs_per_hour=5,
         max_listings_per_run=1000,
         request_delay_seconds=3.6,
+        concurrency=1,
     )
 
     assert config.max_runs_per_hour == 5
@@ -177,6 +178,7 @@ def test_listing_volume_is_raised_through_the_per_run_limit():
         max_runs_per_hour=5,
         max_listings_per_run=1000,
         request_delay_seconds=4.0,
+        concurrency=1,
     )
     assert 800 <= slower.listing_throughput_per_hour <= 1000
 

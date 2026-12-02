@@ -115,6 +115,160 @@ docker compose down -v         # دادهٔ دیتابیس هم پاک می‌ش
 
 ---
 
+## اجرا روی سرور Ubuntu 22.04
+
+همان `docker-compose.yml` روی لینوکس هم کار می‌کند و حتی ساده‌تر است (ایمیج Playwright از پایه لینوکسی است). فقط Docker نصب می‌شود.
+
+### پیش‌نیاز سخت‌افزاری
+
+| منبع | حداقل | پیشنهادی |
+| --- | --- | --- |
+| RAM | ۲ گیگابایت (Chromium حداقل ~۱ گیگ می‌خواهد) | ۴ گیگابایت |
+| CPU | ۲ vCPU | ۴ vCPU |
+| دیسک | ۱۰ گیگابایت آزاد (ایمیج ~۱.۵G + Chromium + پستگرس) | ۲۰ گیگابایت |
+| سیستم | Ubuntu 22.04 LTS (jammy) ۶۴ بیتی | — |
+
+اگر RAM کمتر از ۲ گیگ است، یک `swap` دو گیگابایتی بساز، وگرنه Chromium وسط اجرا کشته می‌شود:
+
+```bash
+sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile
+sudo mkswap /swapfile && sudo swapon /swapfile
+```
+
+### گام ۱: نصب Docker Engine
+
+```bash
+sudo apt update
+sudo apt install -y ca-certificates curl gnupg
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt update
+sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker $USER
+```
+
+بعد از `usermod` یک بار از سرور خارج و دوباره وارد شو (یا `newgrp docker`) و بررسی کن:
+
+```bash
+docker compose version
+```
+
+### گام ۲: انتقال پروژه
+
+```bash
+sudo mkdir -p /opt/dubicars && sudo chown $USER:$USER /opt/dubicars
+cd /opt/dubicars
+git clone <REPOSITORY_URL> .        # یا: scp dubicars_scraper_gaarazh.zip . && unzip dubicars_scraper_gaarazh.zip
+cp .env.example .env
+nano .env
+```
+
+در `.env` سرور، این‌ها را تنظیم کن:
+
+```ini
+MAX_LISTINGS_PER_RUN=30000
+BATCH_SIZE=20
+CONCURRENCY=4
+REQUEST_DELAY_SECONDS=1
+CHALLENGE_SETTLE_SECONDS=15
+MAX_RUNS_PER_HOUR=5
+POSTGRES_PASSWORD=یک-رمز-قوی
+TZ=Asia/Tehran
+```
+
+`DATABASE_URL` را دست نزن (compose خودش به `db:5432` وصل می‌کند).
+
+### گام ۳: اجرا
+
+```bash
+cd /opt/dubicars
+docker compose up -d --build          # db + api
+docker compose ps                     # هر دو باید Up (healthy) باشند
+curl -s http://127.0.0.1:8000/cars | head -c 300
+```
+
+یک اجرای اسکرپر:
+
+```bash
+docker compose --profile scrape run --rm scraper --once
+```
+
+اجرای پیوسته داخل یک session پایدار:
+
+```bash
+tmux new -s scrape 'cd /opt/dubicars && docker compose --profile scrape run --rm scraper'
+```
+
+### گام ۴: اجرای زمان‌بندی‌شده (cron)
+
+هر ۲۰ دقیقه یک اجرا (ساعت ۳ اجرا، زیر سقف ۵). سقف خودش جلوی اجرای اضافه را می‌گیرد و پیام می‌دهد.
+
+```bash
+crontab -e
+```
+
+```cron
+*/20 * * * * cd /opt/dubicars && /usr/bin/docker compose --profile scrape run --rm scraper --once >> /var/log/dubicars-cron.log 2>&1
+```
+
+### گام ۵: دسترسی به API از بیرون (اختیاری)
+
+روش پیشنهادی: API روی loopback بماند و nginx جلوی آن بنشیند.
+
+```bash
+sudo apt install -y nginx
+sudo tee /etc/nginx/sites-available/dubicars >/dev/null <<'EOF'
+server {
+    listen 80;
+    server_name api.example.com;
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+}
+EOF
+sudo ln -s /etc/nginx/sites-available/dubicars /etc/nginx/sites-enabled/
+sudo nginx -t && sudo systemctl reload nginx
+sudo apt install -y certbot python3-certbot-nginx
+sudo certbot --nginx -d api.example.com
+```
+
+روش سریع (بدون nginx): در `.env` مقدار `API_BIND=0.0.0.0` را بگذار، بعد فقط برای IP خودت پورت را باز کن:
+
+```bash
+sudo ufw allow from YOUR.IP.ADD.RESS to any port 8000 proto tcp
+```
+
+پورت ۵۴۳۲ (پستگرس) هیچ‌وقت منتشر نمی‌شود و از بیرون در دسترس نیست.
+
+### نگهداری
+
+```bash
+# لاگ
+cd /opt/dubicars && docker compose logs -f api ; tail -f logs/scraper.log
+
+# پشتیبان دیتابیس
+docker compose exec db pg_dump -U dubicars dubicars > backup-$(date +%F).sql
+
+# بازگردانی
+cat backup-2026-12-02.sql | docker compose exec -T db psql -U dubicars -d dubicars
+
+# به‌روزرسانی کد
+git pull && docker compose up -d --build
+
+# آزادکردن دیسک (ایمیج‌های قدیمی)
+docker image prune -f
+```
+
+سرویس‌های `db` و `api` با `restart: unless-stopped` بعد از ری‌استارت سرور خودشان بالا می‌آیند. اسکرپر یک job یک‌باره است و با cron یا `tmux` اجرا می‌شود.
+
+> در کانتینر `--headed` ممکن نیست (نمایشگر نیست) و مرورگر همیشه headless است. سقف ۵ اجرا در ساعت و احترام به بلاک Cloudflare هم روی سرور دقیقاً همان‌طور اعمال می‌شود.
+
+---
+
 ## ۲. ساخت دیتابیس PostgreSQL
 
 اگر PostgreSQL نصب است و `psql` در PATH قرار دارد، در PowerShell:

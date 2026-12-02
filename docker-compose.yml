@@ -1,5 +1,12 @@
 # Docker stack: PostgreSQL + API, plus the scraper on demand.
-# Usage is documented in README.md, section "اجرا با Docker".
+# Works on Windows (Docker Desktop) and on an Ubuntu 22.04 server.
+# Usage: README.md, sections "اجرا با Docker" and "اجرا روی سرور Ubuntu 22.04".
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   db:
     image: postgres:16-alpine
@@ -7,6 +14,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-dubicars}
       POSTGRES_USER: ${POSTGRES_USER:-dubicars}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me}
+      TZ: ${TZ:-Asia/Tehran}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -14,6 +22,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+    logging: *default-logging
     restart: unless-stopped
 
   api:
@@ -25,15 +34,18 @@ services:
       # Inside the compose network the database is the "db" service on port 5432.
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-dubicars}:${POSTGRES_PASSWORD:-change_me}@db:5432/${POSTGRES_DB:-dubicars}
       LOG_FILE: /app/logs/scraper.log
+      TZ: ${TZ:-Asia/Tehran}
     command: ["uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
-      # Loopback only: reachable from this computer, not from the network.
-      - "127.0.0.1:8000:8000"
+      # Loopback by default. On a server set API_BIND=0.0.0.0 in .env to publish
+      # it, or (safer) keep loopback and put nginx in front of it.
+      - "${API_BIND:-127.0.0.1}:8000:8000"
     volumes:
       - ./logs:/app/logs
     depends_on:
       db:
         condition: service_healthy
+    logging: *default-logging
     restart: unless-stopped
 
   scraper:
@@ -46,12 +58,16 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-dubicars}:${POSTGRES_PASSWORD:-change_me}@db:5432/${POSTGRES_DB:-dubicars}
       HEADLESS: "true"
       LOG_FILE: /app/logs/scraper.log
+      TZ: ${TZ:-Asia/Tehran}
     volumes:
       - ./logs:/app/logs
       - ./blocked_pages:/app/blocked_pages
+    # Chromium crashes on the default 64 MB /dev/shm of a container.
+    shm_size: "1gb"
     depends_on:
       db:
         condition: service_healthy
+    logging: *default-logging
     restart: "no"
 
 volumes:

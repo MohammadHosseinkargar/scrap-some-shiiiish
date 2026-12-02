@@ -1,36 +1,58 @@
+# Docker stack: PostgreSQL + API, plus the scraper on demand.
+# Usage is documented in README.md, section "اجرا با Docker".
 services:
   db:
     image: postgres:16-alpine
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-dubicars}
-      POSTGRES_USER: ${POSTGRES_USER:-scraper}
+      POSTGRES_USER: ${POSTGRES_USER:-dubicars}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-scraper} -d ${POSTGRES_DB:-dubicars}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dubicars} -d ${POSTGRES_DB:-dubicars}"]
       interval: 5s
       timeout: 5s
       retries: 20
-
-  scraper:
-    build: .
-    env_file: .env
-    depends_on:
-      db:
-        condition: service_healthy
-    command: ["python", "-m", "app.scraper"]
-    profiles: ["jobs"]
+    restart: unless-stopped
 
   api:
     build: .
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Inside the compose network the database is the "db" service on port 5432.
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-dubicars}:${POSTGRES_PASSWORD:-change_me}@db:5432/${POSTGRES_DB:-dubicars}
+      LOG_FILE: /app/logs/scraper.log
+    command: ["uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      # Loopback only: reachable from this computer, not from the network.
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./logs:/app/logs
     depends_on:
       db:
         condition: service_healthy
-    ports:
-      - "8000:8000"
-    command: ["uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    restart: unless-stopped
+
+  scraper:
+    build: .
+    profiles: ["scrape"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-dubicars}:${POSTGRES_PASSWORD:-change_me}@db:5432/${POSTGRES_DB:-dubicars}
+      HEADLESS: "true"
+      LOG_FILE: /app/logs/scraper.log
+    volumes:
+      - ./logs:/app/logs
+      - ./blocked_pages:/app/blocked_pages
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
 
 volumes:
   postgres_data:

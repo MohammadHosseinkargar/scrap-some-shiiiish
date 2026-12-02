@@ -23,7 +23,95 @@
 | PowerShell | PowerShell 5.1 یا PowerShell 7 |
 | اینترنت | برای نصب بسته‌ها، دریافت Chromium و خواندن sitemap |
 
-Docker لازم نیست. فایل‌های `Dockerfile` و `docker-compose.yml` قدیمی فقط برای سازگاری باقی مانده‌اند و برای اجرای ویندوزی استفاده نمی‌شوند.
+اگر نمی‌خواهی هیچ‌چیز روی ویندوز نصب کنی، بخش «اجرا با Docker» را بخوان: فقط Docker Desktop لازم است و پایتون، Chromium و PostgreSQL داخل کانتینر می‌آیند. برای نصب مستقیم، از بخش ۲ ادامه بده.
+
+---
+
+## اجرا با Docker (بدون نصب Python و PostgreSQL)
+
+مسیر «سیستم خام»: تنها چیزی که نصب می‌شود **Docker Desktop** است؛ پایتون، Chromium با تمام کتابخانه‌های سیستمی و PostgreSQL داخل کانتینر آماده می‌شوند.
+
+پیش‌نیاز: ویندوز ۱۰/۱۱ ۶۴ بیتی، WSL2 و Docker Desktop 4.27 یا بالاتر (Compose نسخه ۲.۲۴+). برای بررسی:
+
+```powershell
+docker --version
+docker compose version
+```
+
+فایل‌های مربوطه:
+
+| فایل | نقش |
+| --- | --- |
+| `Dockerfile` | ایمیج بر پایه `mcr.microsoft.com/playwright/python:v1.56.0-jammy` (Chromium از پیش نصب) |
+| `docker/entrypoint.sh` | انتظار برای PostgreSQL ← اجرای migration ← اجرای دستور |
+| `docker-compose.yml` | سرویس‌های `db`، `api` و `scraper` |
+| `.dockerignore` | جلوگیری از ورود `venv`، `.env`، لاگ‌ها و داده‌های محلی به ایمیج |
+
+### گام ۱: فایل تنظیمات
+
+```powershell
+cd C:\Users\MohamadHossein\Downloads\dubicars_scraper
+copy .env.example .env
+```
+
+`DATABASE_URL` را برای داکر تغییر نده؛ compose خودش آن را به `db:5432` تنظیم می‌کند و مقدار داخل `environment` بر `.env` اولویت دارد. بقیهٔ کلیدها (`MAX_LISTINGS_PER_RUN`، `BATCH_SIZE`، `CONCURRENCY`، `REQUEST_DELAY_SECONDS`، `CHALLENGE_SETTLE_SECONDS`) همان‌طور که در `.env` نوشته‌ای به کانتینر می‌روند.
+
+### گام ۲: بالا آوردن دیتابیس و API
+
+```powershell
+docker compose up -d --build
+```
+
+- اولین بار چند دقیقه طول می‌کشد (دریافت ایمیج Playwright حدود ۱.۵ گیگابایت).
+- `db` با حجم دائمی `postgres_data` بالا می‌آید؛ پورت ۵۴۳۲ به بیرون منتشر نمی‌شود، پس با PostgreSQL محلی خودت (پورت ۵۴۳۳) تعارض ندارد.
+- `api` روی `http://127.0.0.1:8000` بالا می‌آید:
+
+```powershell
+curl.exe http://127.0.0.1:8000/cars
+```
+
+### گام ۳: اجرای اسکرپر
+
+یک اجرا (معادل `python -m app.scraper --once`):
+
+```powershell
+docker compose --profile scrape run --rm scraper --once
+```
+
+اجرای پیوسته تا اتمام صف:
+
+```powershell
+docker compose --profile scrape run --rm scraper
+```
+
+- `--headed` در کانتینر معنی ندارد (نمایشگری وجود ندارد) و مرورگر همیشه headless است.
+- سقف ۵ اجرا در ساعت داخل کانتینر هم اعمال می‌شود؛ اگر پر باشد همان پیام «Next allowed run at …» چاپ می‌شود و هیچ اسلاتی مصرف نمی‌شود.
+- داده‌ها در حجم `postgres_data` می‌مانند؛ `docker compose down` آن‌ها را پاک نمی‌کند.
+
+### دیدن لاگ و داده
+
+```powershell
+docker compose logs -f api
+docker compose exec db psql -U dubicars -d dubicars -c "select count(*) from cars;"
+```
+
+لاگ اسکرپر هم در `logs/scraper.log` روی خود ویندوز ذخیره می‌شود (bind mount) و پوشهٔ `blocked_pages/` برای صفحه‌های رد‌شده باقی می‌ماند.
+
+### تغییر تنظیمات یا کد
+
+- تغییر `.env`: `docker compose up -d --force-recreate` (اجرای بعدی `scraper` خودش `.env` را می‌خواند).
+- تغییر کد: `docker compose up -d --build`.
+
+### پاک‌سازی
+
+```powershell
+docker compose down            # کانتینرها می‌روند، داده می‌ماند
+docker compose down -v         # دادهٔ دیتابیس هم پاک می‌شود (احتیاط)
+```
+
+### همان محدودیت‌ها، بدون استثنا
+
+کانتینر هیچ کنترل امنیتی را دور نمی‌زند: نه Cloudflare، نه CAPTCHA، نه احراز هویت. اگر دوبی‌کارز ۴۰۳ بدهد، اجرا با همان پیام متوقف می‌شود و سقف ۵ اجرا در ساعت هم با `MAX_RUNS_PER_HOUR` بالاتر نمی‌رود.
 
 ---
 

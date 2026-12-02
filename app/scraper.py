@@ -36,7 +36,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import AUTHORIZED_MAX_RUNS_PER_HOUR, PROJECT_ROOT, settings
 from app.database import DatabaseUnavailable, SessionLocal, check_database, init_db
-from app.limiter import RunPlan, finish_run, plan_run, touch_run
+from app.limiter import RunPlan, finish_run, plan_run, runs_summary, touch_run
 from app.logging_setup import setup_logging
 from app.models import ScrapeRun, ScrapeTask
 from app.parse import parse_listing
@@ -578,6 +578,19 @@ async def _acquire_run_plan(args: argparse.Namespace, resume: bool) -> RunPlan:
                 "Next allowed run at %s",
                 plan.runs_in_window,
                 settings.max_runs_per_hour,
+                _local_time(plan.next_allowed_at),
+            )
+            try:
+                summary = await asyncio.to_thread(runs_summary, SessionLocal)
+                starts = list(summary.get("starts") or [])
+            except SQLAlchemyError:
+                starts = []
+            log.warning(
+                "nothing was scraped and no slot was used: the window already holds %d "
+                "run(s), started at %s. The oldest one leaves the window at %s, and only "
+                "then can a new run begin.",
+                plan.runs_in_window,
+                ", ".join(start[11:19] for start in starts) or "unknown",
                 _local_time(plan.next_allowed_at),
             )
             return plan
